@@ -7,6 +7,7 @@ import mobidex.shared.CodexSessionProjection
 import mobidex.shared.CodexSessionThread
 import mobidex.shared.CodexSessionTurn
 import mobidex.shared.ConversationSection
+import mobidex.shared.CodexFolderlessPaths
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -28,6 +29,12 @@ data class CodexThread(
         get() = name?.trim()?.ifEmpty { null }
             ?: preview.trim().ifEmpty { null }
             ?: cwd.trimEnd('/').substringAfterLast('/').ifEmpty { id }
+
+    val folderLabel: String
+        get() = if (isFolderless) "No Folder" else cwd.trim()
+
+    val isFolderless: Boolean
+        get() = CodexFolderlessPaths.isFolderlessCwd(cwd)
 
     val updatedAt: Instant
         get() = Instant.ofEpochSecond(updatedAtEpochSeconds)

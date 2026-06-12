@@ -209,6 +209,7 @@ private struct ThreadLoadScope: Equatable, Hashable {
     var projectID: UUID?
     var cwd: String?
     var sessionPaths: Set<String>
+    var isShowingAllSessions: Bool
     var includeArchivedSessions: Bool
 }
 
@@ -251,6 +252,7 @@ private enum ActiveTurnSendBehavior {
 }
 
 enum NewSessionLocation: Equatable {
+    case noFolder
     case codexWorktree
     case projectDirectory
 }
@@ -288,6 +290,7 @@ final class AppViewModel: ObservableObject {
     @Published private(set) var selectedProjectID: UUID?
     @Published private(set) var isShowingAllSessions = false
     @Published private(set) var threads: [CodexThread] = []
+    @Published private(set) var noFolderThreads: [CodexThread] = []
     @Published private(set) var selectedThreadID: String?
     @Published private(set) var selectedThread: CodexThread?
     @Published private(set) var conversationSections: [ConversationSection] = []
@@ -487,11 +490,15 @@ final class AppViewModel: ObservableObject {
     }
 
     var canCreateSession: Bool {
-        appServer != nil && selectedProject != nil && !isSessionMutationInFlight
+        appServer != nil && canStartCodexSessionInCurrentScope && !isSessionMutationInFlight
     }
 
     var canChooseNewSessionLocation: Bool {
-        selectedServer != nil && selectedProject != nil && !isNewSessionBlockedBySessionAction
+        canStartCodexSessionInCurrentScope && !isNewSessionBlockedBySessionAction
+    }
+
+    var canStartNoFolderSession: Bool {
+        selectedServer?.backendType == .codexAppServer && !isNewSessionBlockedBySessionAction
     }
 
     var isStartingNewSession: Bool {
@@ -505,8 +512,19 @@ final class AppViewModel: ObservableObject {
             || isOperationActive(.respondingToApproval)
     }
 
+    private var canStartCodexSessionInCurrentScope: Bool {
+        selectedServer?.backendType == .codexAppServer && (selectedProject != nil || isShowingAllSessions)
+    }
+
     var sessionSections: [SessionListSection] {
         SessionListSections.sections(threads: threads, projects: selectedServer?.projects ?? [])
+    }
+
+    var noFolderSessionSections: [SessionListSection] {
+        SessionListSections.sections(
+            threads: threads.filter(\.isFolderless),
+            projects: selectedServer?.projects ?? []
+        )
     }
 
     var contextUsageFraction: Double? {
@@ -559,6 +577,7 @@ final class AppViewModel: ObservableObject {
         connectionState = .disconnected
         statusMessage = nil
         resetSessionState(clearThreads: true)
+        noFolderThreads = []
         pendingApprovals = []
         // Full ACP teardown (mirrors closeConnection): leaving the events task running or the
         // client unclosed lets a stale disconnect/serverRequest corrupt the next connection's
@@ -637,6 +656,30 @@ final class AppViewModel: ObservableObject {
             return
         }
         resetSessionState(clearThreads: true)
+    }
+
+    func showProjectList() {
+        guard isShowingAllSessions else {
+            return
+        }
+        isShowingAllSessions = false
+        suppressThreadAutoSelection = true
+        suppressCachedThreadSelection = true
+        invalidateSessionRefreshes()
+        selectedProjectID = selectedServer?.projects.firstAddedProjectID
+        resetSessionState(clearThreads: true)
+    }
+
+    func openNoFolderThread(_ thread: CodexThread) async {
+        selectAllSessions()
+        threads = sortedThreads([thread] + noFolderThreads.filter { $0.id != thread.id })
+        await openThread(thread)
+    }
+
+    @discardableResult
+    func startNoFolderSession() async -> String? {
+        selectAllSessions()
+        return await startNewSession(location: .noFolder)
     }
 
     @discardableResult
@@ -1177,6 +1220,11 @@ final class AppViewModel: ObservableObject {
         guard let serverID = selectedServerID else {
             return
         }
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["MOBIDEX_DEMO_FOLDERLESS"] == "1" {
+            return
+        }
+        #endif
         await autoConnectSelectedServer(serverID)
     }
 
@@ -1208,6 +1256,84 @@ final class AppViewModel: ObservableObject {
             statusMessage = error.localizedDescription
         }
     }
+
+    #if DEBUG
+    @MainActor
+    func seedFolderlessDemoData() {
+        let serverID = UUID(uuidString: "00000000-0000-0000-0000-00000000D0C5")!
+        let appProject = ProjectRecord(
+            path: "/Users/demo/code/mobidex",
+            activeChatCount: 1,
+            lastActiveChatAt: Date(timeIntervalSince1970: 1_770_000_500)
+        )
+        let analyticsProject = ProjectRecord(path: "/Users/demo/code/resq_analytics")
+        let server = ServerRecord(
+            id: serverID,
+            displayName: "Demo Codex",
+            host: "demo.local",
+            username: "demo",
+            authMethod: .password,
+            projects: [appProject, analyticsProject],
+            createdAt: Date(timeIntervalSince1970: 1_770_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_770_000_500)
+        )
+        let docsFolderless = CodexThread(
+            id: "demo-folderless-docs",
+            preview: "Plan Close API migration",
+            cwd: "/Users/demo/Documents/Codex/2026-06-12/plan-close-api-migration",
+            status: .idle,
+            updatedAt: Date(timeIntervalSince1970: 1_770_000_600),
+            createdAt: Date(timeIntervalSince1970: 1_770_000_000),
+            turns: [
+                CodexTurn(
+                    id: "turn-demo-folderless-docs",
+                    items: [
+                        .userMessage(id: "item-demo-user", text: "Sketch the Close API migration plan."),
+                        .agentMessage(id: "item-demo-agent", text: "Demo folderless chat loaded from Documents/Codex. This is not attached to a project folder.")
+                    ],
+                    status: "completed",
+                    error: nil
+                )
+            ]
+        )
+        let blankFolderless = CodexThread(
+            id: "demo-folderless-blank",
+            preview: "Set Up SSH Between Devices",
+            cwd: "",
+            status: .idle,
+            updatedAt: Date(timeIntervalSince1970: 1_770_000_550),
+            createdAt: Date(timeIntervalSince1970: 1_770_000_000),
+            turns: [
+                CodexTurn(
+                    id: "turn-demo-folderless-blank",
+                    items: [
+                        .userMessage(id: "item-demo-blank-user", text: "Help me set up SSH between devices."),
+                        .agentMessage(id: "item-demo-blank-agent", text: "Demo blank-cwd folderless chat. It should appear in the same Chats section.")
+                    ],
+                    status: "completed",
+                    error: nil
+                )
+            ]
+        )
+
+        servers = [server]
+        selectedServerID = serverID
+        selectedProjectID = appProject.id
+        isShowingAllSessions = false
+        threads = []
+        noFolderThreads = sortedThreads([docsFolderless, blankFolderless])
+        selectedThreadID = nil
+        selectedThread = nil
+        selectedThreadTokenUsage = nil
+        liveItems = []
+        resetConversationSections(items: [])
+        changedFiles = []
+        diffSnapshot = .empty
+        pendingApprovals = []
+        connectionState = .disconnected
+        statusMessage = "Folderless demo data loaded."
+    }
+    #endif
 
     private func autoConnectSelectedServer(_ serverID: UUID) async {
         guard selectedServerID == serverID,
@@ -1323,6 +1449,10 @@ final class AppViewModel: ObservableObject {
             return
         }
 
+        if syncActiveChatCounts {
+            suppressThreadAutoSelection = true
+            suppressCachedThreadSelection = true
+        }
         syncSucceeded = await runOperation(.refreshingSessions, status: "Refreshing sessions") {
             try await loadThreads(forceReload: true)
         } && syncSucceeded
@@ -1342,6 +1472,9 @@ final class AppViewModel: ObservableObject {
                 syncActiveChatCounts: true,
                 includeRemoteDiscovery: true
             )
+            if let appServer {
+                try await loadNoFolderThreads(appServer: appServer)
+            }
         }
     }
 
@@ -1355,7 +1488,7 @@ final class AppViewModel: ObservableObject {
         do {
             statusMessage = "Opening terminal"
             let credential = try await loadCredentialFromStore(serverID: selectedServer.id)
-            let cwd = selectedThread?.cwd ?? selectedProject?.path
+            let cwd = selectedThread?.cwd.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? selectedProject?.path
             let session = try await terminalService.openTerminal(cwd: cwd, columns: columns, rows: rows, server: selectedServer, credential: credential)
             statusMessage = nil
             return session
@@ -1424,15 +1557,20 @@ final class AppViewModel: ObservableObject {
     @discardableResult
     func startNewSession(location: NewSessionLocation = .codexWorktree) async -> String? {
         guard let selectedServer else { return nil }
-        guard let selectedProject else {
+        let startsWithoutFolder = location == .noFolder
+        guard startsWithoutFolder || selectedProject != nil else {
             statusMessage = AppViewModelError.missingProject.localizedDescription
+            return nil
+        }
+        guard !startsWithoutFolder || isShowingAllSessions else {
+            statusMessage = "Use the Chats section to start a chat without a folder."
             return nil
         }
         guard !isNewSessionBlockedBySessionAction else {
             statusMessage = AppViewModelError.newSessionBlocked.localizedDescription
             return nil
         }
-        let cwd = selectedProject.path
+        let cwd = selectedProject?.path
         let scope = currentThreadLoadScope
         var createdThreadID: String?
         suppressThreadAutoSelection = true
@@ -1459,17 +1597,20 @@ final class AppViewModel: ObservableObject {
                 )
             }
             guard selectedServerID == selectedServer.id,
-                  selectedProjectID == selectedProject.id,
                   currentThreadLoadScope == scope else {
                 throw AppViewModelError.selectionChanged
             }
-            let sessionCwd: String
+            let sessionCwd: String?
             switch location {
+            case .noFolder:
+                sessionCwd = nil
             case .codexWorktree:
+                guard let cwd else {
+                    throw AppViewModelError.missingProject
+                }
                 statusMessage = "Creating worktree"
                 let credential = try await loadCredentialFromStore(serverID: selectedServer.id)
                 guard selectedServerID == selectedServer.id,
-                      selectedProjectID == selectedProject.id,
                       currentThreadLoadScope == scope else {
                     throw AppViewModelError.selectionChanged
                 }
@@ -1480,10 +1621,12 @@ final class AppViewModel: ObservableObject {
                     try await self.sshService.createCodexWorktree(from: cwd, server: selectedServer, credential: credential)
                 }
             case .projectDirectory:
+                guard let cwd else {
+                    throw AppViewModelError.missingProject
+                }
                 sessionCwd = cwd
             }
             guard selectedServerID == selectedServer.id,
-                  selectedProjectID == selectedProject.id,
                   currentThreadLoadScope == scope else {
                 throw AppViewModelError.selectionChanged
             }
@@ -1507,14 +1650,20 @@ final class AppViewModel: ObservableObject {
             suppressCachedThreadSelection = false
             createdThreadID = thread.id
             threads = sortedThreads([thread] + threads.filter { $0.id != thread.id })
+            if thread.isFolderless {
+                noFolderThreads = sortedThreads([thread] + noFolderThreads.filter { $0.id != thread.id })
+            }
             invalidateSessionCaches(for: selectedServerID)
             cacheThreadList(threads, scope: currentThreadLoadScope)
             cacheThreadDetail(thread: thread, liveItems: liveItems, sections: conversationSections)
-            statusMessage = location == .codexWorktree ? "New session created in a worktree." : "New session created."
+            statusMessage = switch location {
+            case .noFolder: "New chat created."
+            case .codexWorktree: "New session created in a worktree."
+            case .projectDirectory: "New session created."
+            }
         }
         if createdThreadID == nil,
            selectedServerID == selectedServer.id,
-           selectedProjectID == selectedProject.id,
            currentThreadLoadScope == scope {
             suppressThreadAutoSelection = false
         }
@@ -1705,6 +1854,7 @@ final class AppViewModel: ObservableObject {
             try await appServer.archiveThread(threadID: archivedID)
             queuedTurnInputsByThreadID.removeValue(forKey: archivedID)
             threads.removeAll { $0.id == archivedID }
+            noFolderThreads.removeAll { $0.id == archivedID }
             threadListCache.removeAll()
             threadDetailCache.removeValue(forKey: threadDetailCacheKey(threadID: archivedID))
             if selectedThreadID == archivedID {
@@ -1735,6 +1885,9 @@ final class AppViewModel: ObservableObject {
                 threads[index] = restored
             } else {
                 threads.insert(restored, at: 0)
+            }
+            if restored.isFolderless {
+                noFolderThreads = sortedThreads([restored] + noFolderThreads.filter { $0.id != restored.id })
             }
             threadListCache.removeAll()
             await refreshThreadListAfterEvent()
@@ -2116,6 +2269,7 @@ final class AppViewModel: ObservableObject {
                 projectID: nil,
                 cwd: nil,
                 sessionPaths: [],
+                isShowingAllSessions: true,
                 includeArchivedSessions: showsArchivedSessions
             )
         }
@@ -2124,6 +2278,7 @@ final class AppViewModel: ObservableObject {
             projectID: selectedProjectID,
             cwd: selectedProject?.path,
             sessionPaths: Set(selectedProject?.sessionPaths ?? selectedProject.map { [$0.path] } ?? []),
+            isShowingAllSessions: false,
             includeArchivedSessions: showsArchivedSessions
         )
     }
@@ -2392,6 +2547,17 @@ final class AppViewModel: ObservableObject {
         try await listOpenSessionSummaries(appServer: appServer)
     }
 
+    private func loadNoFolderThreads(appServer: CodexAppServerClient) async throws {
+        let loaded = try await appServer.listThreads(
+            cwd: nil,
+            includeArchived: showsArchivedSessions,
+            pageLimit: sessionListInitialPageLimit
+        )
+        noFolderThreads = sortedThreads(
+            loaded.filter(\.isFolderless)
+        )
+    }
+
     private func listOpenSessionSummaries(appServer: CodexAppServerClient) async throws -> [CodexThread] {
         let loadedThreadIDs = try await appServer.listLoadedThreadIDs(limit: 1_000)
         guard !loadedThreadIDs.isEmpty else {
@@ -2658,6 +2824,9 @@ final class AppViewModel: ObservableObject {
 
     private func promoteProjectToProjectList(for thread: CodexThread) {
         guard let selectedServerID else { return }
+        guard !thread.isFolderless else {
+            return
+        }
         var nextServers = servers
         guard let serverIndex = nextServers.firstIndex(where: { $0.id == selectedServerID }) else {
             return
@@ -2897,6 +3066,9 @@ final class AppViewModel: ObservableObject {
             }
             let sorted = sortedThreads(loadedThreads)
             threads = sorted
+            if scope.isShowingAllSessions {
+                noFolderThreads = sorted.filter(\.isFolderless)
+            }
             cacheThreadList(sorted, scope: scope)
             if let selectedSummary = loadedThreads.first(where: { $0.id == selectedThreadID }),
                selectedSummary.status.isActive {
@@ -2917,6 +3089,9 @@ final class AppViewModel: ObservableObject {
             }
             let sorted = sortedThreads(loadedThreads)
             threads = sorted
+            if scope.isShowingAllSessions {
+                noFolderThreads = sorted.filter(\.isFolderless)
+            }
             cacheThreadList(sorted, scope: scope)
         } catch {
             statusMessage = error.localizedDescription
@@ -3061,8 +3236,11 @@ final class AppViewModel: ObservableObject {
     }
 
     private func threadMatchesScope(_ thread: CodexThread, scope: ThreadLoadScope) -> Bool {
+        if scope.isShowingAllSessions {
+            return thread.isFolderless
+        }
         guard !scope.sessionPaths.isEmpty else {
-            return true
+            return false
         }
         if scope.sessionPaths.contains(thread.cwd) {
             return true
@@ -3082,12 +3260,31 @@ final class AppViewModel: ObservableObject {
         appServer: CodexAppServerClient,
         pageLimit: Int? = nil
     ) async throws -> [CodexThread] {
-        guard !scope.sessionPaths.isEmpty else {
-            return try await appServer.listThreads(
+        if scope.isShowingAllSessions {
+            let loaded = try await appServer.listThreads(
                 cwd: nil,
                 includeArchived: scope.includeArchivedSessions,
                 pageLimit: pageLimit
             )
+            let noFolder = sortedThreads(
+                loaded.filter(\.isFolderless)
+            )
+            noFolderThreads = noFolder
+            return noFolder
+        }
+        guard !scope.sessionPaths.isEmpty else {
+            let loaded = try await appServer.listThreads(
+                cwd: scope.cwd,
+                includeArchived: scope.includeArchivedSessions,
+                pageLimit: pageLimit
+            )
+            if scope.cwd == nil {
+                noFolderThreads = sortedThreads(
+                    loaded.filter(\.isFolderless)
+                )
+                return []
+            }
+            return loaded
         }
         var merged: [CodexThread] = []
         var seen = Set<String>()
@@ -3107,6 +3304,9 @@ final class AppViewModel: ObservableObject {
                 cwd: nil,
                 includeArchived: scope.includeArchivedSessions,
                 pageLimit: pageLimit
+            )
+            noFolderThreads = sortedThreads(
+                unscopedThreads.filter(\.isFolderless)
             )
             let groupedSessionIDs = SharedKMPBridge.sessionIDsForProject(
                 threads: unscopedThreads,

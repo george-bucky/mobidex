@@ -957,8 +957,19 @@ final class AppViewModelTests: XCTestCase {
           {"id":"thread-app","preview":"App work","cwd":"/srv/app","status":{"type":"idle"},"updatedAt":1770000300,"createdAt":1770000000,"turns":[]}
         ],"nextCursor":null}}
         """)
+        let initialUnscopedList = try await waitForRequest(method: "thread/list", in: transport, after: cursor)
+        cursor = initialUnscopedList.nextCursor
+        params = try requestParams(for: initialUnscopedList, in: transport)
+        XCTAssertNil(params["cwd"])
+        transport.receive("""
+        {"id":\(initialUnscopedList.id),"result":{"data":[
+          {"id":"thread-no-folder","preview":"No folder work","status":{"type":"idle"},"updatedAt":1770000450,"createdAt":1770000000,"turns":[]},
+          {"id":"thread-app","preview":"App work","cwd":"/srv/app","status":{"type":"idle"},"updatedAt":1770000300,"createdAt":1770000000,"turns":[]}
+        ],"nextCursor":null}}
+        """)
         await connectTask.value
         await skipSettledBackgroundRequests(in: transport, cursor: &cursor)
+        XCTAssertEqual(viewModel.noFolderThreads.map(\.id), ["thread-no-folder"])
         XCTAssertNil(viewModel.selectedThreadID)
 
         viewModel.selectProject(appProject.id)
@@ -1002,6 +1013,7 @@ final class AppViewModelTests: XCTestCase {
         XCTAssertNil(params["cwd"])
         transport.receive("""
         {"id":\(toolsList.id),"result":{"data":[
+          {"id":"thread-no-folder","preview":"No folder work","status":{"type":"idle"},"updatedAt":1770000450,"createdAt":1770000000,"turns":[]},
           {"id":"thread-tools","preview":"Tools work","cwd":"/srv/tools","status":{"type":"idle"},"updatedAt":1770000400,"createdAt":1770000000,"turns":[]},
           {"id":"thread-app","preview":"App work","cwd":"/srv/app","status":{"type":"idle"},"updatedAt":1770000300,"createdAt":1770000000,"turns":[]}
         ],"nextCursor":null}}
@@ -1009,10 +1021,77 @@ final class AppViewModelTests: XCTestCase {
         await refreshTask.value
 
         XCTAssertFalse(viewModel.isRefreshingSessions)
-        XCTAssertEqual(viewModel.threads.map(\.id), ["thread-tools", "thread-app"])
+        XCTAssertEqual(viewModel.threads.map(\.id), ["thread-no-folder"])
+        XCTAssertEqual(viewModel.noFolderThreads.map(\.id), ["thread-no-folder"])
         XCTAssertNil(viewModel.selectedThreadID)
         XCTAssertNil(viewModel.selectedThread)
         XCTAssertTrue(viewModel.conversationSections.isEmpty)
+        await viewModel.disconnect()
+    }
+
+    @MainActor
+    func testNoProjectConnectPopulatesNoFolderChatsWithoutOpeningMixedUnscopedThreads() async throws {
+        let server = ServerRecord(
+            displayName: "Build Box",
+            host: "build.example.com",
+            username: "mazdak",
+            authMethod: .password,
+            projects: []
+        )
+        let repository = InMemoryServerRepository(servers: [server])
+        let credentials = InMemoryCredentialStore()
+        try credentials.saveCredential(SSHCredential(password: "secret"), serverID: server.id)
+        let transport = MockCodexLineTransport()
+        let viewModel = AppViewModel(
+            repository: repository,
+            credentialStore: credentials,
+            sshService: ScriptedSSHService(appServer: CodexAppServerClient(transport: transport))
+        )
+
+        let connectTask = Task { await viewModel.connectSelectedServer() }
+        var cursor = 0
+        let initialize = try await waitForRequest(method: "initialize", in: transport, after: cursor)
+        cursor = initialize.nextCursor
+        transport.receive(#"{"id":\#(initialize.id),"result":{}}"#)
+        let list = try await waitForRequest(method: "thread/list", in: transport, after: cursor)
+        cursor = list.nextCursor
+        var params = try requestParams(for: list, in: transport)
+        XCTAssertNil(params["cwd"])
+        transport.receive("""
+        {"id":\(list.id),"result":{"data":[
+          {"id":"thread-docs-folderless","preview":"Codex docs chat","cwd":"/Users/gregbockhold/Documents/Codex/2026-06-12/example-chat","status":{"type":"idle"},"updatedAt":1770000460,"createdAt":1770000000,"turns":[]},
+          {"id":"thread-no-folder","preview":"No folder work","status":{"type":"idle"},"updatedAt":1770000450,"createdAt":1770000000,"turns":[]},
+          {"id":"thread-folder","preview":"Folder work","cwd":"/srv/app","status":{"type":"idle"},"updatedAt":1770000300,"createdAt":1770000000,"turns":[]}
+        ],"nextCursor":null}}
+        """)
+        await connectTask.value
+
+        XCTAssertEqual(viewModel.noFolderThreads.map(\.id), ["thread-docs-folderless", "thread-no-folder"])
+        XCTAssertTrue(viewModel.threads.isEmpty)
+        XCTAssertNil(viewModel.selectedThreadID)
+        XCTAssertNil(viewModel.selectedThread)
+
+        cursor = transport.sentLinesSnapshot.count
+        transport.receive("""
+        {"method":"thread/started","params":{"thread":{
+          "id":"thread-folder-live",
+          "preview":"Folder live",
+          "cwd":"/srv/app",
+          "status":{"type":"idle"},
+          "updatedAt":1770000500,
+          "createdAt":1770000000,
+          "turns":[]
+        }}}
+        """)
+        let eventList = try await waitForRequest(method: "thread/list", in: transport, after: cursor)
+        params = try requestParams(for: eventList, in: transport)
+        XCTAssertNil(params["cwd"])
+        transport.receive(#"{"id":\#(eventList.id),"result":{"data":[],"nextCursor":null}}"#)
+        await skipSettledBackgroundRequests(in: transport, cursor: &cursor)
+
+        XCTAssertNil(viewModel.selectedThreadID)
+        XCTAssertNil(viewModel.selectedThread)
+        XCTAssertTrue(viewModel.threads.isEmpty)
         await viewModel.disconnect()
     }
 
@@ -1714,6 +1793,78 @@ final class AppViewModelTests: XCTestCase {
         XCTAssertTrue(viewModel.conversationSections.isEmpty)
         XCTAssertTrue(viewModel.pendingApprovals.isEmpty)
         XCTAssertEqual(viewModel.statusMessage, "New session created in a worktree.")
+        await viewModel.disconnect()
+    }
+
+    @MainActor
+    func testStartNoFolderSessionFromProjectListOmitsCwd() async throws {
+        let project = ProjectRecord(path: "/srv/app", isAdded: true)
+        let server = ServerRecord(
+            displayName: "Build Box",
+            host: "build.example.com",
+            username: "mazdak",
+            authMethod: .password,
+            projects: [project]
+        )
+        let repository = InMemoryServerRepository(servers: [server])
+        let credentials = InMemoryCredentialStore()
+        try credentials.saveCredential(SSHCredential(password: "secret"), serverID: server.id)
+        let transport = MockCodexLineTransport()
+        let viewModel = AppViewModel(
+            repository: repository,
+            credentialStore: credentials,
+            sshService: ScriptedSSHService(appServer: CodexAppServerClient(transport: transport))
+        )
+
+        let connectTask = Task { await viewModel.connectSelectedServer() }
+        var cursor = 0
+        let initialize = try await waitForRequest(method: "initialize", in: transport, after: cursor)
+        cursor = initialize.nextCursor
+        transport.receive(#"{"id":\#(initialize.id),"result":{}}"#)
+        let list = try await waitForRequest(method: "thread/list", in: transport, after: cursor)
+        cursor = list.nextCursor
+        transport.receive(#"{"id":\#(list.id),"result":{"data":[],"nextCursor":null}}"#)
+        await connectTask.value
+
+        XCTAssertTrue(viewModel.canStartNoFolderSession)
+
+        transport.receive("""
+        {"method":"thread/started","params":{"thread":{
+          "id":"thread-folder",
+          "preview":"Folder chat",
+          "cwd":"/srv/app",
+          "status":{"type":"idle"},
+          "updatedAt":1770000350,
+          "createdAt":1770000000,
+          "turns":[]
+        }}}
+        """)
+        let eventList = try await waitForRequest(method: "thread/list", in: transport, after: cursor)
+        cursor = eventList.nextCursor
+        XCTAssertNil(viewModel.selectedThreadID)
+        transport.receive(#"{"id":\#(eventList.id),"result":{"data":[],"nextCursor":null}}"#)
+
+        cursor = transport.sentLinesSnapshot.count
+        let newSessionTask = Task { await viewModel.startNoFolderSession() }
+        let startThread = try await waitForRequest(method: "thread/start", in: transport, after: cursor)
+        let params = try requestParams(for: startThread, in: transport)
+        XCTAssertNil(params["cwd"])
+        transport.receive("""
+        {"id":\(startThread.id),"result":{"thread":{
+          "id":"thread-no-folder",
+          "preview":"No folder chat",
+          "status":{"type":"idle"},
+          "updatedAt":1770000400,
+          "createdAt":1770000400,
+          "turns":[]
+        }}}
+        """)
+
+        let createdThreadID = await newSessionTask.value
+        XCTAssertEqual(createdThreadID, "thread-no-folder")
+        XCTAssertEqual(viewModel.selectedThread?.folderLabel, "No Folder")
+        XCTAssertEqual(viewModel.noFolderThreads.map(\.id), ["thread-no-folder"])
+        XCTAssertEqual(viewModel.statusMessage, "New chat created.")
         await viewModel.disconnect()
     }
 
@@ -3025,9 +3176,11 @@ final class AppViewModelTests: XCTestCase {
         cursor = transport.sentLinesSnapshot.count
         let refreshTask = Task { await viewModel.refreshProjects() }
         let loadedList = try await waitForRequest(method: "thread/loaded/list", in: transport, after: cursor)
+        cursor = loadedList.nextCursor
         transport.receive("""
         {"id":\(loadedList.id),"result":{"data":[]}}
         """)
+        try await respondToEmptyUnscopedThreadListFallback(in: transport, cursor: &cursor)
         await refreshTask.value
 
         XCTAssertTrue(try XCTUnwrap(viewModel.selectedServer).projects.isEmpty)
@@ -3138,6 +3291,7 @@ final class AppViewModelTests: XCTestCase {
             in: transport,
             after: cursor
         )
+        try await respondToEmptyUnscopedThreadListFallback(in: transport, cursor: &cursor)
         await refreshTask.value
 
         let refreshedProject = try XCTUnwrap(viewModel.selectedServer?.projects.first)
@@ -3320,6 +3474,7 @@ final class AppViewModelTests: XCTestCase {
             in: transport,
             after: cursor
         )
+        try await respondToEmptyUnscopedThreadListFallback(in: transport, cursor: &cursor)
         await refreshTask.value
 
         let projects = try XCTUnwrap(viewModel.selectedServer?.projects)

@@ -109,6 +109,82 @@ class AppViewModelNewSessionTest {
     }
 
     @Test
+    fun startNoFolderSessionFromProjectListOmitsCwd() = runTest(dispatcher) {
+        val project = ProjectRecord(path = "/srv/app")
+        val server = server(project)
+        val transport = ScriptedAppServerTransport()
+        val model = viewModel(server, FakeSshService(transport))
+        advanceUntilIdle()
+
+        var completed = false
+        model.startNoFolderSession { completed = it }
+        waitUntil { completed }
+
+        assertTrue(completed, "state=${model.state.value}, methods=${transport.sentMethods}")
+        assertEquals(listOf<String?>(null), transport.startThreadCwds)
+        assertEquals("thread-new", model.state.value.selectedThreadID)
+        assertEquals(documentsCodexCwd, model.state.value.selectedThread?.cwd)
+        assertEquals("No Folder", model.state.value.selectedThread?.folderLabel)
+        assertEquals(true, model.state.value.selectedThread?.isFolderless)
+        assertEquals(listOf("thread-new"), model.state.value.noFolderThreads.map { it.id })
+    }
+
+    @Test
+    fun noFolderChatsIgnoreFolderThreadStartedEvents() = runTest(dispatcher) {
+        val project = ProjectRecord(path = "/srv/app")
+        val server = server(project)
+        val transport = ScriptedAppServerTransport()
+        val model = viewModel(server, FakeSshService(transport))
+        advanceUntilIdle()
+
+        model.selectAllSessionsAndRefresh()
+        waitUntil {
+            model.state.value.isShowingAllSessions &&
+                model.state.value.connectionState == ServerConnectionState.Connected &&
+                !model.state.value.isRefreshingSessions &&
+                transport.sentMethods.any { it == "thread/list" }
+        }
+        assertEquals(null, model.state.value.selectedThreadID)
+        val listCount = transport.sentMethods.count { it == "thread/list" }
+
+        transport.notify(
+            "thread/started",
+            buildJsonObject {
+                put("thread", threadJson("thread-folder", "/srv/app"))
+            },
+        )
+        waitUntil { transport.sentMethods.count { it == "thread/list" } > listCount }
+
+        assertEquals(null, model.state.value.selectedThreadID)
+        assertEquals(null, model.state.value.selectedThread)
+    }
+
+    @Test
+    fun noProjectScopeIgnoresFolderThreadStartedEvents() = runTest(dispatcher) {
+        val server = server(emptyList())
+        val transport = ScriptedAppServerTransport()
+        val model = viewModel(server, FakeSshService(transport))
+        advanceUntilIdle()
+
+        assertEquals(null, model.state.value.selectedProjectID)
+        assertEquals(null, model.state.value.selectedThreadID)
+        assertTrue(model.state.value.threads.isEmpty())
+        val listCount = transport.sentMethods.count { it == "thread/list" }
+
+        transport.notify(
+            "thread/started",
+            buildJsonObject {
+                put("thread", threadJson("thread-folder", "/srv/app"))
+            },
+        )
+        waitUntil { transport.sentMethods.count { it == "thread/list" } > listCount }
+
+        assertEquals(null, model.state.value.selectedThreadID)
+        assertEquals(null, model.state.value.selectedThread)
+        assertTrue(model.state.value.threads.isEmpty())
+    }
+
+    @Test
     fun selectingCurrentProjectShowsSessionListWithoutOpeningCachedThread() = runTest(dispatcher) {
         val project = ProjectRecord(path = "/srv/app")
         val server = server(project)
@@ -300,12 +376,15 @@ class AppViewModelNewSessionTest {
         )
 
     private fun server(project: ProjectRecord): ServerRecord =
+        server(listOf(project))
+
+    private fun server(projects: List<ProjectRecord>): ServerRecord =
         ServerRecord(
             displayName = "Devbox",
             host = "example.com",
             username = "ubuntu",
             authMethod = ServerAuthMethod.Password,
-            projects = listOf(project),
+            projects = projects,
         )
 
     private fun thread(id: String, cwd: String, preview: String = "New work"): CodexThread =
@@ -317,6 +396,17 @@ class AppViewModelNewSessionTest {
             updatedAtEpochSeconds = 1_770_000_300,
             createdAtEpochSeconds = 1_770_000_000,
         )
+
+    private fun threadJson(id: String, cwd: String): JsonObject =
+        buildJsonObject {
+            put("id", JsonPrimitive(id))
+            put("preview", JsonPrimitive(id))
+            put("cwd", JsonPrimitive(cwd))
+            put("status", buildJsonObject { put("type", JsonPrimitive("idle")) })
+            put("updatedAt", JsonPrimitive(1_770_000_300))
+            put("createdAt", JsonPrimitive(1_770_000_000))
+            put("turns", JsonArray(emptyList()))
+        }
 }
 
 private class FakeServerRepository(initialServers: List<ServerRecord>) : ServerRepository {
@@ -383,6 +473,8 @@ private class FakeSshService(
         error("Terminal is not used by these tests.")
 }
 
+private const val documentsCodexCwd = "/Users/gregbockhold/Documents/Codex/2026-06-12/example-chat"
+
 private class ScriptedAppServerTransport(
     private val startThreadGate: CompletableDeferred<Unit>? = null,
     private val startTurnGate: CompletableDeferred<Unit>? = null,
@@ -405,7 +497,7 @@ private class ScriptedAppServerTransport(
                 startThreadGate?.await()
                 val cwd = request["params"]?.jsonObject?.get("cwd")?.jsonPrimitive?.contentOrNull
                 startThreadCwds += cwd
-                respond(id, buildJsonObject { put("thread", threadJson("thread-new", cwd ?: "/srv/app")) })
+                respond(id, buildJsonObject { put("thread", threadJson("thread-new", cwd ?: documentsCodexCwd)) })
             }
             "thread/list" -> respond(id, buildJsonObject { put("data", JsonArray(listOf(threadJson("thread-new", "/srv/app")))) })
             "thread/resume", "thread/read" -> {

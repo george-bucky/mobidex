@@ -54,7 +54,7 @@ struct CodexThread: Identifiable, Decodable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
         preview = try container.decodeIfPresent(String.self, forKey: .preview) ?? ""
-        cwd = try container.decode(String.self, forKey: .cwd)
+        cwd = try container.decodeIfPresent(String.self, forKey: .cwd) ?? ""
         status = try container.decode(CodexThreadStatus.self, forKey: .status)
         updatedAt = Date(timeIntervalSince1970: TimeInterval(try container.decode(Int.self, forKey: .updatedAt)))
         createdAt = Date(timeIntervalSince1970: TimeInterval(try container.decode(Int.self, forKey: .createdAt)))
@@ -87,11 +87,64 @@ struct CodexThread: Identifiable, Decodable, Equatable, Sendable {
             ?? id
     }
 
+    var folderLabel: String {
+        isFolderless ? "No Folder" : cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isFolderless: Bool {
+        CodexFolderlessPaths.isFolderless(cwd)
+    }
+
     var isUserFacingSession: Bool {
         guard let sourceKind else {
             return true
         }
         return !sourceKind.hasPrefix("subAgent")
+    }
+}
+
+enum CodexFolderlessPaths {
+    static func isFolderless(_ cwd: String) -> Bool {
+        let path = cwd.trimmingCharacters(in: .whitespacesAndNewlines).trimmingTrailingSlashes
+        guard !path.isEmpty else {
+            return true
+        }
+        let components = path.split(separator: "/").map(String.init)
+        guard let documentsIndex = components.lastIndex(of: "Documents") else {
+            return false
+        }
+        let codexIndex = documentsIndex + 1
+        let dateIndex = documentsIndex + 2
+        let folderIndex = documentsIndex + 3
+        return components.indices.contains(folderIndex)
+            && components.indices.contains(codexIndex)
+            && components.indices.contains(dateIndex)
+            && components[codexIndex] == "Codex"
+            && isISODateFolder(components[dateIndex])
+            && !components[folderIndex].isEmpty
+    }
+
+    private static func isISODateFolder(_ value: String) -> Bool {
+        guard value.count == 10 else {
+            return false
+        }
+        let characters = Array(value)
+        return characters.indices.allSatisfy { index in
+            if index == 4 || index == 7 {
+                return characters[index] == "-"
+            }
+            return characters[index].isNumber
+        }
+    }
+}
+
+private extension String {
+    var trimmingTrailingSlashes: String {
+        var value = self
+        while value.hasSuffix("/") {
+            value.removeLast()
+        }
+        return value
     }
 }
 
